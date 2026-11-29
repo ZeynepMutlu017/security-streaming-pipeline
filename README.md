@@ -10,7 +10,8 @@ A streaming security analytics pipeline that replays real network traffic from t
 ## Architecture
 
 ```
-│  CSV replay  │───▶│  Kafka  │───▶│ Spark Structured │───▶│ Elasticsearch │───▶│  Kibana  │                   
+CSV replay producer ──▶ Kafka ──▶ Spark Structured Streaming ──▶ Elasticsearch ──▶ Kibana
+     (Python)          (flows)     (clean → detect → alert)      (flows / alerts)  (dashboards)
 ```
 
 1. **Producer** reads cleaned CIC-IDS2017 flow records, sorts them by event time and publishes them to Kafka as JSON.
@@ -41,6 +42,42 @@ Before writing any detection rule, the dataset was profiled with Spark. Key find
 
 **Cleaning decisions:** strip column names, parse and fix timestamps into `event_time`, drop rows with negative duration and exact duplicates, drop constant/duplicate/unreliable columns, and avoid the provided rate columns.
 
+## Cleaning
+
+Full notebook: [`notebooks/02_cleaning.ipynb`](notebooks/02_cleaning.ipynb)
+
+- **Rows:** 958,121 → **958,059**. The 55 rows with negative duration (all BENIGN) and 7 exact duplicates were dropped; no attack flows were lost.
+- **Timestamps:** parsed and corrected into `event_time` (hours below 8 shifted by +12).
+- **Columns:** 85 → 13, renamed to snake_case for Kafka/Elasticsearch compatibility. Constant, duplicate and unreliable columns are excluded.
+- **Output:** `data/processed/flows_clean` (Parquet).
+
+**Validation against the official attack schedule**
+
+| Attack | Official | Data (`event_time`) | Flows |
+|---|---|---|---|
+| FTP-Patator | 09:20–10:20 | 09:17–10:30 | 7,938 |
+| SSH-Patator | 14:00–15:00 | 14:09–15:11 | 5,897 |
+| PortScan | 13:55–15:29 | 13:05–15:23 | 158,930 |
+| DDoS | 15:56–16:16 | 15:56–16:16 | 128,027 |
+
+- Attack windows match the schedule within a few minutes.
+- Only 8 PortScan flows appear before 13:55; they look like preliminary test connections from the attacker. Labels are not modified.
+- Because of NAT, the attacker appears as **172.16.0.1** (the firewall's internal address) inside the network, so alerts will report this IP.
+
+**Clean dataset schema**
+
+| Column | Type | Description |
+|---|---|---|
+| `event_time` | timestamp | Flow start time (minute resolution, AM/PM corrected) |
+| `src_ip`, `dst_ip` | string | Source / destination IP |
+| `src_port`, `dst_port` | int | Source / destination port |
+| `protocol` | int | 6 = TCP, 17 = UDP, 0 = other |
+| `duration_us` | int | Flow duration in microseconds |
+| `fwd_packets`, `bwd_packets` | int | Packets in forward / backward direction |
+| `fwd_bytes`, `bwd_bytes` | long | Bytes in forward / backward direction |
+| `label` | string | Ground-truth label (BENIGN or attack type) |
+| `source_file` | string | Original CSV file |
+
 ## Detection rules (planned)
 
 | Rule | Logic (per source IP, time window) | Target label |
@@ -59,11 +96,13 @@ Kafka 4.1 · Spark 4.1 (PySpark, Structured Streaming) · Elasticsearch 9.1 · K
 
 ```
 security-streaming-pipeline/
-├── data/                         # CIC-IDS2017 CSVs (not committed)
+├── data/                         # Raw CSVs and processed Parquet (not committed)
+│   └── processed/flows_clean/    # Output of 02_cleaning
 ├── notebooks/
-│   └── 01_data_quality.ipynb     # Data profiling, findings and cleaning decisions
+│   ├── 01_data_quality.ipynb     # Data profiling, findings and cleaning decisions
+│   └── 02_cleaning.ipynb         # Cleaning, validation and Parquet export
 ├── producer/                     # Kafka replay producer
-├── spark_jobs/                   # Streaming cleaning + detection jobs
+├── spark_jobs/                   # Streaming detection jobs
 ├── kibana/                       # Exported dashboards
 ├── docker-compose.yml
 └── README.md
@@ -103,11 +142,15 @@ Kafka is available at `localhost:9092` from the host and `kafka:29092` from othe
 
 > Allocate at least 8 GB of memory to Docker. Security is disabled for Elasticsearch and JupyterLab runs without a token — **local development only**.
 
+### 3. Run the notebooks
+
+Open JupyterLab and run `01_data_quality.ipynb` and `02_cleaning.ipynb` in order. The second notebook writes the clean dataset to `data/processed/flows_clean`.
+
 ## Roadmap
 
 - [x] Project setup and Docker infrastructure (Kafka, Spark, Elasticsearch, Kibana)
 - [x] Data quality analysis and cleaning decisions
-- [ ] Cleaning notebook and reusable cleaning function
+- [x] Cleaning notebook and clean Parquet dataset
 - [ ] Detection rule prototyping and threshold selection (batch)
 - [ ] Kafka replay producer
 - [ ] Spark streaming job: Kafka → Elasticsearch
