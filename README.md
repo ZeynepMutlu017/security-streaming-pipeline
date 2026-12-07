@@ -78,15 +78,60 @@ Full notebook: [`notebooks/02_cleaning.ipynb`](notebooks/02_cleaning.ipynb)
 | `label` | string | Ground-truth label (BENIGN or attack type) |
 | `source_file` | string | Original CSV file |
 
-## Detection rules (planned)
+## Detection rules
 
-| Rule | Logic (per source IP, time window) | Target label |
+Full notebook: [`notebooks/03_detection_prototyping.ipynb`](notebooks/03_detection_prototyping.ipynb)
+
+The rules were prototyped in batch on the clean dataset before moving to streaming. Traffic is grouped **per source IP in 1-minute tumbling windows** (56,162 windows, 176 of them contain attack flows), and thresholds were derived from the data by comparing BENIGN and attack windows.
+
+**Window features**
+
+| Feature | Description |
+|---|---|
+| `flows` | Number of flows |
+| `client_dst_ports` | Distinct destination ports, counting only flows with `src_port >= 1024` (excludes server responses) |
+| `ftp_ssh_flows` | Flows to port 21 or 22 |
+
+**Rules** (evaluated in priority order)
+
+| Priority | Rule | Condition | Target label |
+|---|---|---|---|
+| 1 | Port scan | `client_dst_ports >= 500` | PortScan |
+| 2 | Brute force | `ftp_ssh_flows >= 20` and `ftp_ssh_flows / flows >= 0.8` | FTP-Patator, SSH-Patator |
+| 3 | DoS / DDoS | `flows >= 2000` | DDoS |
+
+**Window-level results**
+
+| Rule | TP | FP | FN | Precision | Recall |
+|---|---|---|---|---|---|
+| Brute force | 123 | 0 | 4 | 1.000 | 0.969 |
+| Port scan | 11 | 0 | 16 | 1.000 | 0.407 |
+| DoS / DDoS | 20 | 2 | 2 | 0.909 | 0.909 |
+
+- No attack was reported as the wrong attack type.
+- Only 2 false alarms among 55,986 BENIGN windows: heavy legitimate traffic from 192.168.10.14 and the DDoS targeted server's own response traffic.
+
+**Attack-level results:** all four attack types were detected.
+
+| Attack | First labelled flow | First alert |
 |---|---|---|
-| Brute force | Many short connections to port 21/22 | FTP-Patator, SSH-Patator |
-| Port scan | High number of distinct destination ports | PortScan |
-| DoS / DDoS | Sudden spike in flows toward one destination | DDoS |
+| FTP-Patator | 09:17 | 09:19 (official start 09:20) |
+| SSH-Patator | 14:09 | 14:09 |
+| PortScan | 13:05 | 14:51 |
+| DDoS | 15:56 | 15:56 |
 
-Alerts will be evaluated against ground-truth labels (precision, recall) per file and attack type.
+**Key observations**
+
+- **Server responses look like scans.** A BENIGN window with 1,894 distinct destination ports is the DDoS targeted server (192.168.10.50) answering attack traffic: 2,022 of its 2,085 flows come from source port 80. Counting only client-side flows (`src_port >= 1024`) removes it.
+- **Nmap's footprint.** With the firewall off (14:51–15:23), scan windows reach ~1,000 distinct ports per minute, matching Nmap's default top 1,000 ports. The busiest BENIGN window reaches 193, so the threshold (500) sits well between the two.
+- **Port scan phases.** Preliminary connections (13:05–13:52) and scanning with the firewall on (13:55–14:16, only 5 ports visible behind the firewall) do not look like scans in this capture. This drives the low window-level recall; scans that reach the network are detected in their first minute.
+- **Brute force vs. scan.** During the firewall-on phase, scan windows reach 20+ flows to port 21/22. The ratio condition (`>= 0.8`) prevents them from being reported as brute force.
+
+**Limitations**
+
+- Thresholds are tuned on this dataset; round values were chosen to avoid overfitting.
+- A slow scan touching fewer than 500 ports per minute would be missed.
+- The DoS/DDoS rule works per source IP. In this capture the three DDoS attackers appear behind a single NAT address (172.16.0.1), so the attack looks like a single-source DoS. A real distributed attack from many IPs would need a per-destination rule.
 
 ## Tech stack
 
@@ -99,8 +144,9 @@ security-streaming-pipeline/
 ├── data/                         # Raw CSVs and processed Parquet (not committed)
 │   └── processed/flows_clean/    # Output of 02_cleaning
 ├── notebooks/
-│   ├── 01_data_quality.ipynb     # Data profiling, findings and cleaning decisions
-│   └── 02_cleaning.ipynb         # Cleaning, validation and Parquet export
+│   ├── 01_data_quality.ipynb           # Data profiling, findings and cleaning decisions
+│   ├── 02_cleaning.ipynb               # Cleaning, validation and Parquet export
+│   └── 03_detection_prototyping.ipynb  # Window features, rule thresholds and evaluation
 ├── producer/                     # Kafka replay producer
 ├── spark_jobs/                   # Streaming detection jobs
 ├── kibana/                       # Exported dashboards
@@ -144,14 +190,14 @@ Kafka is available at `localhost:9092` from the host and `kafka:29092` from othe
 
 ### 3. Run the notebooks
 
-Open JupyterLab and run `01_data_quality.ipynb` and `02_cleaning.ipynb` in order. The second notebook writes the clean dataset to `data/processed/flows_clean`.
+Open JupyterLab and run the notebooks in order: `01_data_quality.ipynb`, `02_cleaning.ipynb` and `03_detection_prototyping.ipynb`. The second notebook writes the clean dataset to `data/processed/flows_clean`, which the third notebook reads.
 
 ## Roadmap
 
 - [x] Project setup and Docker infrastructure (Kafka, Spark, Elasticsearch, Kibana)
 - [x] Data quality analysis and cleaning decisions
 - [x] Cleaning notebook and clean Parquet dataset
-- [ ] Detection rule prototyping and threshold selection (batch)
+- [x] Detection rule prototyping and threshold selection (batch)
 - [ ] Kafka replay producer
 - [ ] Spark streaming job: Kafka → Elasticsearch
 - [ ] Streaming detection rules: brute force, port scan, DDoS
